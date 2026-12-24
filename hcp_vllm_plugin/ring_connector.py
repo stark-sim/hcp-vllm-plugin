@@ -126,6 +126,71 @@ def _align_down(num_tokens: int, block_size: int) -> int:
     return (num_tokens // block_size) * block_size
 
 
+def _first_group_block_ids(blocks: Any) -> list[int]:
+    """KV-cache group 0 block ids from a KVCacheBlocks-like object."""
+    getter = getattr(blocks, "get_block_ids", None)
+    if callable(getter):
+        groups = getter()
+        if groups:
+            return [int(b) for b in groups[0]]
+        return []
+    raw = getattr(blocks, "blocks", None) or ()
+    if raw:
+        first = raw[0]
+        if first and hasattr(first[0], "block_id"):
+            return [int(b.block_id) for b in first]
+        return [int(b) for b in first]
+    return []
+
+
+def _iter_scheduled_req_ids(scheduler_output: Any) -> list[str]:
+    """Request ids scheduled this step: new reqs + cached (running/resumed)."""
+    ids: list[str] = []
+    seen: set[str] = set()
+    for new_req in getattr(scheduler_output, "scheduled_new_reqs", None) or []:
+        req_id = (
+            new_req.get("req_id") if isinstance(new_req, dict) else new_req.req_id
+        )
+        if req_id is not None and req_id not in seen:
+            seen.add(req_id)
+            ids.append(str(req_id))
+    cached = getattr(scheduler_output, "scheduled_cached_reqs", None)
+    if cached is not None:
+        if isinstance(cached, dict):
+            cached_ids = cached.get("req_ids") or []
+        else:
+            cached_ids = getattr(cached, "req_ids", None) or []
+        for req_id in cached_ids:
+            if req_id not in seen:
+                seen.add(req_id)
+                ids.append(str(req_id))
+    return ids
+
+
+def _has_scheduled_tokens(scheduler_output: Any, req_id: str) -> bool:
+    """True when req_id has at least one token scheduled in this step."""
+    nst = getattr(scheduler_output, "num_scheduled_tokens", None)
+    if isinstance(nst, dict):
+        return int(nst.get(req_id, 0) or 0) > 0
+    return True
+
+
+def _ring_params_from_request(request: Any) -> dict[str, Any]:
+    """Per-request hcp_ring overrides from a Request-like object.
+
+    Prefers ``request.kv_transfer_params`` (vLLM v1 Request, populated from
+    ``sampling_params.extra_args["kv_transfer_params"]``) and falls back to
+    ``request.sampling_params.extra_args`` for lightweight/fake requests.
+    """
+    kv_params = getattr(request, "kv_transfer_params", None)
+    if kv_params:
+        return dict((kv_params or {}).get("hcp_ring") or {})
+    sp = getattr(request, "sampling_params", None)
+    if sp is not None:
+        return _ring_params_from_sampling(sp)
+    return {}
+
+
 def _decode_ring_on() -> bool:
     """Decode-ring (memory-split decode + streaming prefill) is the DEFAULT.
     HCP_RING_DECODE_RING=0 explicitly selects the legacy owner-collapse
@@ -237,6 +302,30 @@ class RingReqMeta:
 
 
 @dataclass
+class _PendingRingLoad:
+    """Consumer-side load data captured in update_state_after_alloc.
+
+    Cached/resumed requests in scheduled_cached_reqs do not carry
+    block_ids/sampling_params in the scheduler output, so everything needed
+    for the load RingReqMeta is captured at allocation time.
+    """
+
+    first_block_id: int
+    chunk_keys: list[str]
+    peer_urls: list[str]
+    prefix_len: int
+
+
+@dataclass
+class _PendingRingStore:
+    """Producer-side store data captured in update_state_after_alloc."""
+
+    prompt_token_ids: list[int]
+    block_ids: list[int]
+    ring_params: dict[str, Any]
+
+
+@dataclass
 class HcpRingConnectorMetadata(KVConnectorMetadata):
     requests: list[RingReqMeta] = field(default_factory=list)
     # Requests finished between the previous and current steps (copied from
@@ -305,7 +394,11 @@ class HcpRingKvConnector(KVConnectorBase_V1):
                 pred = urls[i - 1] if i > 0 else ""
                 self._prefix_peer_urls = [pred] * i
 
-        self._requests_need_load: dict[str, "Request"] = {}
+        self._requests_need_load: dict[str, _PendingRingLoad] = {}
+        # Producer-side store pending: req_id -> captured prompt/block/params
+        # (update_state_after_alloc -> build_connector_meta), popped once the
+        # store metadata is emitted so decode steps do not re-save.
+        self._producer_pending: dict[str, _PendingRingStore] = {}
         self._saved_tokens: dict[str, int] = {}
         self._saved_layers: dict[str, int] = {}
         # Readiness poll hygiene: a chunk that reported _READY stays ready
@@ -558,9 +651,7 @@ class HcpRingKvConnector(KVConnectorBase_V1):
 
         # Per-request params (kv_transfer_params.hcp_ring) override globals,
         # so concurrent requests may reference different peer chunk sets.
-        rp = (getattr(request, "kv_transfer_params", None) or {}).get(
-            "hcp_ring"
-        ) or {}
+        rp = _ring_params_from_request(request)
         # Presence (not truthiness) decides override, so a request can
         # explicitly opt out with prefix_len=0 even when globals are set.
         prefix_len = int(rp["prefix_len"]) if "prefix_len" in rp else self._prefix_len
@@ -607,31 +698,60 @@ class HcpRingKvConnector(KVConnectorBase_V1):
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
     ) -> None:
-        if num_external_tokens > 0:
-            self._requests_need_load[request.request_id] = request
+        rp = _ring_params_from_request(request)
+        if num_external_tokens > 0 and self._consumer_side:
+            block_ids = _first_group_block_ids(blocks)
+            if not block_ids:
+                raise ValueError(
+                    "HcpRingKvConnector: external KV requested for "
+                    f"{request.request_id} but no blocks were allocated"
+                )
+            chunk_ids, peer_urls = _chunks_and_urls(
+                rp, self._prefix_chunk_ids, self._prefix_peer_urls
+            )
+            self._requests_need_load[request.request_id] = _PendingRingLoad(
+                first_block_id=int(block_ids[0]),
+                chunk_keys=chunk_ids,
+                peer_urls=peer_urls,
+                prefix_len=(
+                    int(rp["prefix_len"]) if "prefix_len" in rp else self._prefix_len
+                ),
+            )
+        if self._producer_side:
+            self._producer_pending[request.request_id] = _PendingRingStore(
+                prompt_token_ids=list(
+                    getattr(request, "prompt_token_ids", None) or []
+                ),
+                block_ids=_first_group_block_ids(blocks),
+                ring_params=rp,
+            )
 
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
         meta = HcpRingConnectorMetadata()
         meta.finished_req_ids = sorted(scheduler_output.finished_req_ids)
-        for new_req in scheduler_output.scheduled_new_reqs:
-            rp = _ring_params_from_sampling(new_req.sampling_params)
-            if new_req.req_id in self._requests_need_load:
+        for req_id in meta.finished_req_ids:
+            self._requests_need_load.pop(req_id, None)
+            self._producer_pending.pop(req_id, None)
+        for req_id in _iter_scheduled_req_ids(scheduler_output):
+            if not _has_scheduled_tokens(scheduler_output, req_id):
+                # Not actually scheduled this step (e.g. zero tokens): keep
+                # pending entries for a later step.
+                continue
+            pending_load = self._requests_need_load.pop(req_id, None)
+            if pending_load is not None:
                 # Consumer side: stage the prefix chunks' KV (no pool slot
                 # mapping — we deliberately do NOT load into the block table).
-                chunk_ids, peer_urls = _chunks_and_urls(
-                    rp, self._prefix_chunk_ids, self._prefix_peer_urls
-                )
                 meta.requests.append(
                     RingReqMeta(
                         is_store=False,
                         chunk_key="",
-                        req_id=new_req.req_id,
-                        first_block_id=new_req.block_ids[0][0],
-                        chunk_keys=chunk_ids,
-                        peer_urls=peer_urls,
-                        prefix_len=int(rp["prefix_len"]) if "prefix_len" in rp else self._prefix_len,
+                        req_id=req_id,
+                        first_block_id=pending_load.first_block_id,
+                        chunk_keys=pending_load.chunk_keys,
+                        peer_urls=pending_load.peer_urls,
+                        prefix_len=pending_load.prefix_len,
                     )
                 )
             if self._producer_side:
@@ -639,14 +759,24 @@ class HcpRingKvConnector(KVConnectorBase_V1):
                 # compute.  On a ring/relay node the own chunk is the
                 # request's suffix: the external prefix is skipped in the
                 # slot mapping.
-                token_ids = new_req.prompt_token_ids or []
-                block_ids = list(new_req.block_ids[0])
+                pending_store = self._producer_pending.pop(req_id, None)
+                if pending_store is None:
+                    continue
+                rp = pending_store.ring_params
                 chunk_key = rp.get("chunk_id") or self._chunk_id
                 skip = 0
                 if self._consumer_side:
-                    plen = int(rp["prefix_len"]) if "prefix_len" in rp else self._prefix_len
+                    plen = (
+                        int(rp["prefix_len"])
+                        if "prefix_len" in rp
+                        else self._prefix_len
+                    )
                     skip = _align_down(plen, self._block_size)
-                slot_mapping = self._make_slot_mapping(token_ids, block_ids, skip)
+                slot_mapping = self._make_slot_mapping(
+                    pending_store.prompt_token_ids,
+                    pending_store.block_ids,
+                    skip,
+                )
                 if slot_mapping.shape[0] > 0:
                     meta.requests.append(
                         RingReqMeta(
@@ -655,23 +785,25 @@ class HcpRingKvConnector(KVConnectorBase_V1):
                             slot_mapping=slot_mapping,
                         )
                     )
-        self._requests_need_load.clear()
         return meta
 
     def _make_slot_mapping(
         self, token_ids: list[int], block_ids: list[int], skip: int = 0
     ) -> torch.Tensor:
         n = _align_down(len(token_ids), self._block_size)
-        block_ids_t = torch.tensor(block_ids[skip // self._block_size : n // self._block_size])
-        num_blocks = block_ids_t.shape[0]
-        if num_blocks == 0:
+        start_blk = skip // self._block_size
+        end_blk = n // self._block_size
+        use_blocks = list(block_ids[start_blk:end_blk])
+        if not use_blocks:
             return torch.empty(0, dtype=torch.long)
-        offsets = torch.arange(0, self._block_size)
-        slot_mapping = (
-            offsets.reshape((1, self._block_size))
-            + block_ids_t.reshape((num_blocks, 1)) * self._block_size
-        ).flatten()[: n - skip]
-        return slot_mapping
+        limit = n - skip
+        slots: list[int] = []
+        for b in use_blocks:
+            base = int(b) * self._block_size
+            slots.extend(range(base, base + self._block_size))
+            if len(slots) >= limit:
+                break
+        return torch.tensor(slots[:limit], dtype=torch.long)
 
     # ------------------------------------------------------------------
     # Worker side
@@ -990,6 +1122,8 @@ class HcpRingKvConnector(KVConnectorBase_V1):
         """Free transient staged KV of finished requests (refcounted per
         chunk) and unbind their first-block -> chunks mapping.  Idempotent."""
         for req_id in finished_req_ids:
+            self._requests_need_load.pop(req_id, None)
+            self._producer_pending.pop(req_id, None)
             self._release_live_entry(req_id)
 
     # ------------------------------------------------------------------
@@ -1013,3 +1147,5 @@ class HcpRingKvConnector(KVConnectorBase_V1):
         self._chunk_refs.clear()
         self._chunk_lens.clear()
         self._ring_blocks.clear()
+        self._requests_need_load.clear()
+        self._producer_pending.clear()
