@@ -58,6 +58,17 @@ Config keys (``kv_connector_extra_config``):
                                 (consumer/relay; empty => local shared-path read)
   - ``ring_serve_port``       : HTTP port to serve the store on (producer/relay)
   - ``ring_load_timeout_s``   : HTTP fetch timeout (consumer/relay)
+  - ``ring_decode_order``     : comma-separated "host:port" P2P ring order
+                                (index 0 = owner); if empty, derived from
+                                ``ring_order`` URLs + ``ring_decode_port``
+  - ``ring_decode_port``      : this node's ring TCP port (default 8950)
+  - ``ring_decode_index``     : explicit ring index (else matched by port /
+                                ``ring_order`` position)
+
+Decode-ring (``HCP_RING_DECODE_RING``, default ``1``) is memory-split over
+the P2P ring transport.  A consumer-side WORKER connector without
+``ring_decode_order``/``ring_order`` fails fast at init (``ValueError``);
+set ``HCP_RING_DECODE_RING=0`` for the legacy HTTP-staging comparison path.
 
 Per-request overrides (multi-request / continuous batching):
   Each request may carry ``SamplingParams(extra_args={"kv_transfer_params":
@@ -506,12 +517,36 @@ class HcpRingKvConnector(KVConnectorBase_V1):
           ring_decode_port  : TCP port for this node (default 8950).
           ring_partial_chunks : comma-separated chunk keys this node serves.
         """
-        from hcp_vllm_plugin.ring_transport import init_ring_transport
-        from hcp_vllm_plugin.ring_decode import RingDecodeNode
-
         cfg = self._kv_transfer_config
         decode_port = int(cfg.get_from_extra_config("ring_decode_port", "8950"))
         order_str = cfg.get_from_extra_config("ring_decode_order", "")
+        order = cfg.get_from_extra_config("ring_order", "")
+
+        if not order_str and not order:
+            # Decode-ring (default) is memory-split over the P2P ring: a
+            # consumer-side node cannot decode without the transport.  Fail
+            # fast at engine init instead of warning and entering decode with
+            # transport=None (FR-106).
+            if self._consumer_side:
+                raise ValueError(
+                    "HcpRingKvConnector: HCP_RING_DECODE_RING=1 (decode-ring "
+                    f"default) requires the P2P ring transport for role "
+                    f"{self._ring_role!r}, but ring_decode_order and "
+                    "ring_order are both empty. Set ring_decode_order="
+                    "'host:port,...' (or ring_order='chunk@url,...'), or set "
+                    "HCP_RING_DECODE_RING=0 for the legacy HTTP-staging path."
+                )
+            # Producer-only nodes never consume a prefix (no decode-ring
+            # registration), so they need no ring transport.
+            logger.warning(
+                "HcpRingKvConnector: ring_decode_order and ring_order both "
+                "empty; producer-only role %r needs no ring transport",
+                self._ring_role,
+            )
+            return
+
+        from hcp_vllm_plugin.ring_transport import init_ring_transport
+        from hcp_vllm_plugin.ring_decode import RingDecodeNode
 
         if order_str:
             # Explicit "host:port,host:port,..." ring order
@@ -522,13 +557,6 @@ class HcpRingKvConnector(KVConnectorBase_V1):
                 ring_addrs.append((host, int(port_s)))
         else:
             # Derive from ring_order: extract hosts from URLs, use decode_port
-            order = cfg.get_from_extra_config("ring_order", "")
-            if not order:
-                logger.warning(
-                    "HcpRingKvConnector: ring_decode_order and ring_order both "
-                    "empty; cannot start ring transport"
-                )
-                return
             specs = [s for s in order.split(",") if s]
             ring_addrs = []
             for s in specs:
@@ -557,13 +585,11 @@ class HcpRingKvConnector(KVConnectorBase_V1):
                     break
         else:
             my_chunk = cfg.get_from_extra_config("ring_my_chunk", self._chunk_id)
-            order = cfg.get_from_extra_config("ring_order", "")
             my_index = 0
-            if order:
-                specs = [s for s in order.split(",") if s]
-                ids = [s.split("@")[0] for s in specs]
-                if my_chunk in ids:
-                    my_index = ids.index(my_chunk)
+            specs = [s for s in order.split(",") if s]
+            ids = [s.split("@")[0] for s in specs]
+            if my_chunk in ids:
+                my_index = ids.index(my_chunk)
 
         # Initialize transport via the module singleton so in-process
         # consumers (validation probes) can find it via get_ring_transport().
@@ -822,6 +848,15 @@ class HcpRingKvConnector(KVConnectorBase_V1):
         need = [r for r in metadata.requests if not r.is_store]
         if not need:
             return
+        streaming = _decode_ring_on()
+        if streaming and self._ring_transport is None:
+            # Defense-in-depth (FR-106): e.g. HCP_RING_DECODE_RING flipped
+            # after init, or a connector built without the init-time transport.
+            raise RuntimeError(
+                "HcpRingKvConnector: decode-ring request needs the P2P ring "
+                "transport, but it was not started: configure ring_decode_order "
+                "(or ring_order), or run with HCP_RING_DECODE_RING=0"
+            )
         layer_order = list(forward_context.no_compile_layers.keys())
         device = "cuda"
         for _ln, _layer in forward_context.no_compile_layers.items():
@@ -829,7 +864,6 @@ class HcpRingKvConnector(KVConnectorBase_V1):
             if torch.is_tensor(kvc) and kvc.numel() > 0:
                 device = str(kvc.device)
             break
-        streaming = _decode_ring_on()
         if not streaming:
             logger.warning(
                 "HcpRingKvConnector: HCP_RING_DECODE_RING=0 — legacy "

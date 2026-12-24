@@ -1,4 +1,4 @@
-"""G0-C 单测：001-g0-fail-closed 的 FR-104 / FR-105（vLLM 连接器）。
+"""G0-C/D 单测：001-g0-fail-closed 的 FR-104 / FR-105 / FR-106（vLLM 连接器）。
 
 纯 Python + 轻量 stub（本机无 vllm/torch/safetensors 安装），覆盖：
 - FR-104: file_connector / ring_connector 的 preempt/resume 元数据：
@@ -6,6 +6,8 @@
   只 pop 已发出条目、块数不足 fail-closed。
 - FR-105: model_id 派生规则 + HcpFileConnector 握手
   一致通过 / 篡改报错 / 缺失报错。
+- FR-106: decode-ring 默认路径无 P2P transport 时的 fail-fast
+  (consumer-side WORKER init 报 ValueError; start_load_kv 防御检查)。
 
 运行（hcp-vllm-plugin 仓根）::
 
@@ -874,6 +876,150 @@ class RingConnectorMetadataTest(_TmpCase):
         # empty block slice -> empty tensor
         sm3 = conn._make_slot_mapping([], [])
         self.assertEqual(_slot_values(sm3), [])
+
+
+class RingP2pFailFastTest(_TmpCase):
+    """FR-106: decode-ring 默认需要 P2P transport，缺失即 fail-fast。"""
+
+    def _make_connector(self, role_name, extra=None):
+        cfg = {
+            "ring_role": role_name,
+            "ring_shared_path": self._tmp.name,
+            "ring_run_id": "run_fr106",
+            "ring_chunk_id": "chunk0",
+            "ring_serve_port": 0,
+        }
+        cfg.update(extra or {})
+        return ring_connector.HcpRingKvConnector(
+            vllm_config=_FakeVllmConfig(cfg),
+            role=KVConnectorRole.WORKER,
+            kv_cache_config=None,
+        )
+
+    def test_fr106_consumer_side_roles_fail_fast_without_transport(self):
+        os.environ.pop("HCP_RING_DECODE_RING", None)  # default "1"
+        os.environ.pop("HCP_RING_DECODE_TRANSPORT", None)
+        for role_name in ("consumer", "relay", "ring"):
+            with self.subTest(role=role_name):
+                with self.assertRaises(ValueError) as cm:
+                    self._make_connector(role_name)
+                msg = str(cm.exception)
+                self.assertIn("ring_decode_order", msg)
+                self.assertIn("HCP_RING_DECODE_RING=0", msg)
+
+    def test_fr106_legacy_env_consumer_init_ok(self):
+        os.environ["HCP_RING_DECODE_RING"] = "0"
+        conn = self._make_connector("consumer")
+        self.assertIsNone(conn._ring_transport)
+
+    def test_fr106_producer_only_needs_no_transport(self):
+        os.environ.pop("HCP_RING_DECODE_RING", None)
+        conn = self._make_connector("producer")
+        self.assertIsNone(conn._ring_transport)
+
+    def test_fr106_configured_decode_order_starts_transport(self):
+        os.environ.pop("HCP_RING_DECODE_RING", None)
+        import hcp_vllm_plugin as pkg
+
+        rt = types.ModuleType("hcp_vllm_plugin.ring_transport")
+        fake_transport = object()
+        init_calls = []
+
+        def _init_ring_transport(addrs, idx):
+            init_calls.append((list(addrs), idx))
+            return fake_transport
+
+        rt.init_ring_transport = _init_ring_transport
+        rd = types.ModuleType("hcp_vllm_plugin.ring_decode")
+
+        class _FakeRingDecodeNode:
+            def __init__(self, run_dir, partial_chunks, my_index):
+                self.run_dir = run_dir
+                self.partial_chunks = partial_chunks
+                self.my_index = my_index
+                self.relay_started = False
+
+            def start_relay(self, transport):
+                self.relay_started = True
+
+        rd.RingDecodeNode = _FakeRingDecodeNode
+        saved = {
+            name: sys.modules.get(name)
+            for name in (
+                "hcp_vllm_plugin.ring_transport",
+                "hcp_vllm_plugin.ring_decode",
+            )
+        }
+        saved_attrs = {
+            name: getattr(pkg, name, None)
+            for name in ("ring_transport", "ring_decode")
+        }
+        sys.modules["hcp_vllm_plugin.ring_transport"] = rt
+        pkg.ring_transport = rt
+        sys.modules["hcp_vllm_plugin.ring_decode"] = rd
+        pkg.ring_decode = rd
+
+        def _restore():
+            for name, mod in (
+                ("hcp_vllm_plugin.ring_transport", rt),
+                ("hcp_vllm_plugin.ring_decode", rd),
+            ):
+                if saved.get(name) is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = saved[name]
+                attr = name.rsplit(".", 1)[1]
+                if saved_attrs.get(attr) is None:
+                    if getattr(pkg, attr, None) is mod:
+                        delattr(pkg, attr)
+                else:
+                    setattr(pkg, attr, saved_attrs[attr])
+
+        self.addCleanup(_restore)
+
+        conn = self._make_connector(
+            "consumer",
+            {
+                "ring_decode_order": "127.0.0.1:18500,127.0.0.1:18501",
+                "ring_decode_index": "0",
+            },
+        )
+        self.assertIs(conn._ring_transport, fake_transport)
+        self.assertIsNotNone(conn._ring_node)
+        self.assertEqual(
+            init_calls,
+            [([("127.0.0.1", 18500), ("127.0.0.1", 18501)], 0)],
+        )
+
+    def test_fr106_start_load_kv_fails_before_side_effects(self):
+        os.environ["HCP_RING_DECODE_RING"] = "0"
+        conn = self._make_connector("producer")  # no transport started
+        os.environ["HCP_RING_DECODE_RING"] = "1"  # flipped after init
+        meta = ring_connector.HcpRingConnectorMetadata(
+            requests=[
+                ring_connector.RingReqMeta(
+                    is_store=False,
+                    chunk_key="",
+                    req_id="r1",
+                    first_block_id=3,
+                    chunk_keys=["c0"],
+                    peer_urls=["http://peer:1"],
+                    prefix_len=8,
+                )
+            ]
+        )
+        conn.bind_connector_metadata(meta)
+
+        class _FakeForwardContext:
+            no_compile_layers = {}
+
+        with self.assertRaises(RuntimeError) as cm:
+            conn.start_load_kv(_FakeForwardContext())
+        self.assertIn("ring_decode_order", str(cm.exception))
+        self.assertEqual(conn._live, {})
+        self.assertEqual(conn._chunk_refs, {})
+        self.assertEqual(conn._ring_blocks, {})
+        self.assertEqual(conn._streams, {})
 
 
 if __name__ == "__main__":

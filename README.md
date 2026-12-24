@@ -66,6 +66,13 @@ consumer 是 TP=1 契约。
 
 ## 快速开始：ring 路线（两进程 loopback）
 
+> **decode-ring 默认与 P2P transport（fail-fast）**：`HCP_RING_DECODE_RING` 默认 `1`
+> （streaming prefill + P2P ring decode）。consumer/relay/ring 这类 consumer-side
+> 的 WORKER 若既没有 `ring_decode_order` 也没有 `ring_order`，connector 在 init
+> 即抛 `ValueError`，不会带着 `transport=None` 进入 decode。下面两进程 loopback
+> 只走 HTTP staging（无 P2P 传输），是 legacy 对照路径：运行时需设
+> `HCP_RING_DECODE_RING=0`。P2P decode-ring 见 `validate_ring_decode_p2p.py`。
+
 producer(算 chunk A 并供取 KV):
 
 ```python
@@ -121,6 +128,7 @@ SamplingParams(
 | `HCP_RING_MERGE` | `triton` | LSE merge 实现(vLLM `merge_attn_states`);`torch` 兜底 |
 | `HCP_RING_SPLIT_TOKENS` | `0` | 无 connector 的单进程验证回退,connector 场景必须保持 `0` |
 | `HCP_RING_ENABLED` | `1` | 总开关 |
+| `HCP_RING_DECODE_RING` | `1` | decode-ring 开关;`1`=streaming prefill + P2P ring decode(consumer 侧需配 `ring_decode_order`/`ring_order`,否则 init fail-fast);`0`=legacy HTTP-staging 对照路径(bulk 整段 prefix staging,非 memory-split) |
 
 ## 当前限制（ring 路线，v0.1）
 
@@ -137,8 +145,9 @@ SamplingParams(
   gate = 与 HCP golden 逐 token 一致；端到端驱动见主仓 `scripts/run_pd_loop_local_white.sh`）
 - `validate_ring_triton_kernel.py` — kernel 数值探针(无需 engine)
 - `validate_ring_backend.py` — 单进程 ring backend(env-split 路径)
-- `validate_ring_connector.py` — 两进程切分 CP(单请求)
-- `validate_ring_concurrent.py` — 两进程切分 CP(多请求连续批)
+- `validate_ring_connector.py` — 两进程切分 CP(单请求;legacy `HCP_RING_DECODE_RING=0` HTTP-staging 路径)
+- `validate_ring_concurrent.py` — 两进程切分 CP(多请求连续批;legacy `HCP_RING_DECODE_RING=0` HTTP-staging 路径)
+- `validate_ring_decode_p2p.py` — P2P ring decode(真 ring 拓扑;需 `HCP_RING_DECODE_RING=1` + `ring_decode_order`)
 - `compat_check.py` — 安装/版本/注册冒烟
 
 跨节点 ring CP 驱动见主仓 `scripts/run_cross_node_*.sh`（white CUDA + pearl ROCm，

@@ -38,6 +38,10 @@ import time
 
 # In-process engine core so hooks / WRITE_TRACK run in this process.
 os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+# Two-process loopback uses HTTP staging only (no P2P ring transport): pin the
+# legacy HCP_RING_DECODE_RING=0 path (FR-106; decode-ring default requires
+# ring_decode_order/ring_order and fails fast at connector init).
+os.environ.setdefault("HCP_RING_DECODE_RING", "0")
 
 MODEL = "/home/stark/models/Qwen2-0.5B-1M"
 NUM_LAYERS = 24  # Qwen2-0.5B
